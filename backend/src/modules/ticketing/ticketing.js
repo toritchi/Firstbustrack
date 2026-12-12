@@ -81,19 +81,34 @@ async function validatorFromKey(key){if(!key)return null; const r=await query('S
 export async function validateTicket(req,res){
   const key=req.get('x-validator-key'); const device=await validatorFromKey(key); if(!device)return fail(res,401,'VALIDATOR_UNAUTHENTICATED','Invalid validator credentials');
   const p=validate.parse(req.body); const hash=hashQr(p.qrToken); const now=p.validatedAt?new Date(p.validatedAt):new Date();
-  const q=await query(`SELECT t.id,t.user_id,t.status,t.valid_from,t.valid_until,o.ticket_type,o.price_dzd FROM tickets t JOIN ticket_offers o ON o.id=t.offer_id WHERE t.qr_token_hash=$1`,[hash]); if(!q.rowCount)return fail(res,404,'TICKET_NOT_FOUND','Ticket QR is not recognized'); const t=q.rows[0];
-  if(t.status!=='ACTIVE')return fail(res,409,'TICKET_NOT_ACTIVE',`Ticket status is ${t.status}`); if(new Date(t.valid_from)>now||new Date(t.valid_until)<=now)return fail(res,409,'TICKET_EXPIRED','Ticket is outside its validity period');
   if(p.busId && p.busId!==device.bus_id)return fail(res,403,'BUS_MISMATCH','Validator is not assigned to the supplied bus');
   const busId=p.busId||device.bus_id;
-  if(p.validationType==='EXIT' && t.ticket_type==='SINGLE') return fail(res,409,'TICKET_EXIT_NOT_ALLOWED','A single-journey ticket does not support an exit validation');
-  const prior=await query(`SELECT count(*)::int AS count FROM ticket_validations WHERE ticket_id=$1 AND validation_type='BOARD'`,[t.id]);
-  const boardCount=prior.rows[0].count;
-  if(t.ticket_type==='SINGLE' && boardCount>=1) return fail(res,409,'TICKET_ALREADY_USED','Single-journey ticket has already been boarded');
-  if(t.ticket_type==='RETURN' && boardCount>=2) return fail(res,409,'RETURN_TICKET_EXHAUSTED','Return ticket has no remaining journey');
-  if(p.offlineEventId){const existing=await query('SELECT id FROM ticket_validations WHERE offline_event_id=$1',[p.offlineEventId]);if(existing.rowCount)return ok(res,{accepted:false,duplicate:true,validationId:existing.rows[0].id});}
-  const v=await query(`INSERT INTO ticket_validations(ticket_id,bus_id,trip_id,validation_type,validated_at,offline_event_id,synced_at) VALUES($1,$2,$3,$4,$5,$6,now()) RETURNING id,ticket_id,bus_id,trip_id,validation_type,validated_at AS "validatedAt"`,[t.id,busId,p.tripId||null,p.validationType,now.toISOString(),p.offlineEventId||null]);
-  if(p.validationType==='BOARD' && t.ticket_type==='SINGLE') await query("UPDATE tickets SET status='USED' WHERE id=$1",[t.id]);
-  ok(res,{accepted:true,validation:v.rows[0],ticket:{id:t.id,ticketType:t.ticket_type,validUntil:t.valid_until}});
+  const out=await withTransaction(async client=>{
+    const reject=(status,code,message)=>({error:[status,code,message]});
+    // The row lock serialises concurrent scans of the same ticket.
+    const t=(await client.query(`SELECT t.id,t.status,t.valid_from,t.valid_until,o.ticket_type FROM tickets t JOIN ticket_offers o ON o.id=t.offer_id WHERE t.qr_token_hash=$1 FOR UPDATE OF t`,[hash])).rows[0];
+    if(!t) return reject(404,'TICKET_NOT_FOUND','Ticket QR is not recognized');
+    // A resent offline event is answered before the status checks: the first delivery may have used up the ticket.
+    if(p.offlineEventId){
+      const e=(await client.query('SELECT id,ticket_id,validation_type,bus_id FROM ticket_validations WHERE offline_event_id=$1',[p.offlineEventId])).rows[0];
+      if(e){
+        if(e.ticket_id!==t.id||e.validation_type!==p.validationType||e.bus_id!==busId) return reject(409,'OFFLINE_EVENT_CONFLICT','Offline event ID was already used for another validation');
+        if(t.status==='REFUNDED'||t.status==='CANCELLED') return reject(409,'TICKET_NOT_ACTIVE',`Ticket status is ${t.status}`);
+        return {data:{accepted:true,duplicate:true,validationId:e.id}};
+      }
+    }
+    if(t.status!=='ACTIVE') return reject(409,'TICKET_NOT_ACTIVE',`Ticket status is ${t.status}`);
+    if(new Date(t.valid_from)>now||new Date(t.valid_until)<=now) return reject(409,'TICKET_EXPIRED','Ticket is outside its validity period');
+    if(p.validationType==='EXIT' && t.ticket_type==='SINGLE') return reject(409,'TICKET_EXIT_NOT_ALLOWED','A single-journey ticket does not support an exit validation');
+    const boardCount=(await client.query(`SELECT count(*)::int AS count FROM ticket_validations WHERE ticket_id=$1 AND validation_type='BOARD'`,[t.id])).rows[0].count;
+    if(p.validationType==='BOARD' && t.ticket_type==='SINGLE' && boardCount>=1) return reject(409,'TICKET_ALREADY_USED','Single-journey ticket has already been boarded');
+    if(p.validationType==='BOARD' && t.ticket_type==='RETURN' && boardCount>=2) return reject(409,'RETURN_TICKET_EXHAUSTED','Return ticket has no remaining journey');
+    const v=await client.query(`INSERT INTO ticket_validations(ticket_id,bus_id,trip_id,validation_type,validated_at,offline_event_id,synced_at) VALUES($1,$2,$3,$4,$5,$6,now()) RETURNING id,ticket_id,bus_id,trip_id,validation_type,validated_at AS "validatedAt"`,[t.id,busId,p.tripId||null,p.validationType,now.toISOString(),p.offlineEventId||null]);
+    if(p.validationType==='BOARD' && t.ticket_type==='SINGLE') await client.query("UPDATE tickets SET status='USED' WHERE id=$1",[t.id]);
+    return {data:{accepted:true,validation:v.rows[0],ticket:{id:t.id,ticketType:t.ticket_type,validUntil:t.valid_until}}};
+  });
+  if(out.error) return fail(res,...out.error);
+  ok(res,out.data);
 }
 
 export async function syncValidator(req,res){
